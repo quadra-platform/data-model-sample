@@ -8,7 +8,7 @@ CREATE SCHEMA IF NOT EXISTS ref;
 CREATE TABLE ref.source (
   source_code text NOT NULL PRIMARY KEY, -- Source identifier: BLOOMBERG, REFINITIV, ECB, OANDA, NPORT, INTERNAL, MANUAL
   source_name text NOT NULL, -- Display name for the source
-  source_type text NOT NULL,
+  access_method text NOT NULL DEFAULT 'files',
   description text NULL, -- Description of what this source provides
   priority smallint NOT NULL DEFAULT 100 CHECK (priority >= 0), -- Source priority (lower wins; 0 = override, 100 = default).
   is_system boolean NOT NULL DEFAULT FALSE, -- Whether this record is system-provided (shipped with Quadra) or organization-specific
@@ -189,9 +189,9 @@ COMMENT ON COLUMN ref.position_type.business_day_offset IS 'Business day offset 
 COMMENT ON COLUMN ref.position_type.is_system IS 'Whether this record is system-provided (shipped with Quadra) or organization-specific';
 COMMENT ON COLUMN ref.position_type.is_active IS 'Whether this position type is currently active';
 
--- Reference table for instrument type classifications using meaningful codes as primary keys
+-- Canonical reference catalogue for held securities and contracts using meaningful codes as primary keys
 CREATE TABLE ref.instrument_type (
-  instrument_type_code text NOT NULL PRIMARY KEY, -- Meaningful business code like CORP_BOND, COMMON_STOCK, CALL_OPTION (TEXT per PostgreSQL principles)
+  instrument_type_code text NOT NULL PRIMARY KEY, -- Uppercase business code like CORP_BOND, COMMON_STOCK, INTEREST_RATE_SWAP, or OPEN_END_FUND (TEXT per PostgreSQL principles)
   name text NOT NULL, -- Display name for the instrument type
   description text NULL, -- Detailed explanation of this instrument type
   category text NOT NULL,
@@ -204,7 +204,7 @@ CREATE TABLE ref.instrument_type (
   sec_classification text NULL, -- SEC-specific classification if applicable (e.g., NPORT asset category codes)
   pricing_method text NULL,
   valuation_frequency text NULL,
-  type_config jsonb NULL, -- Type-specific configuration and attributes (settlement rules, day count conventions, etc.)
+  type_config jsonb NULL, -- Catalogue metadata with consistent cfi_groups and bloomberg_security_type_examples string arrays; hints only, not source mappings
   is_system boolean NOT NULL DEFAULT FALSE, -- Whether this record is system-provided (shipped with Quadra) or organization-specific
   is_active boolean NOT NULL DEFAULT TRUE, -- Whether this instrument type is currently active
   created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -212,8 +212,8 @@ CREATE TABLE ref.instrument_type (
   created_by text NOT NULL DEFAULT USER,
   updated_by text NOT NULL DEFAULT USER
 );
-COMMENT ON TABLE ref.instrument_type IS 'Reference table for instrument type classifications using meaningful codes as primary keys';
-COMMENT ON COLUMN ref.instrument_type.instrument_type_code IS 'Meaningful business code like CORP_BOND, COMMON_STOCK, CALL_OPTION (TEXT per PostgreSQL principles)';
+COMMENT ON TABLE ref.instrument_type IS 'Canonical reference catalogue for held securities and contracts using meaningful codes as primary keys';
+COMMENT ON COLUMN ref.instrument_type.instrument_type_code IS 'Uppercase business code like CORP_BOND, COMMON_STOCK, INTEREST_RATE_SWAP, or OPEN_END_FUND (TEXT per PostgreSQL principles)';
 COMMENT ON COLUMN ref.instrument_type.name IS 'Display name for the instrument type';
 COMMENT ON COLUMN ref.instrument_type.description IS 'Detailed explanation of this instrument type';
 COMMENT ON COLUMN ref.instrument_type.is_marketable IS 'Whether this instrument type can be traded on public markets';
@@ -222,7 +222,7 @@ COMMENT ON COLUMN ref.instrument_type.requires_pricing IS 'Whether this instrume
 COMMENT ON COLUMN ref.instrument_type.supports_fractional_shares IS 'Whether positions can have fractional quantities (true for funds, false for most stocks)';
 COMMENT ON COLUMN ref.instrument_type.regulatory_category IS 'Regulatory classification: SEC_REGISTERED, EXEMPT_SECURITY, COMMODITY, etc.';
 COMMENT ON COLUMN ref.instrument_type.sec_classification IS 'SEC-specific classification if applicable (e.g., NPORT asset category codes)';
-COMMENT ON COLUMN ref.instrument_type.type_config IS 'Type-specific configuration and attributes (settlement rules, day count conventions, etc.)';
+COMMENT ON COLUMN ref.instrument_type.type_config IS 'Catalogue metadata with consistent cfi_groups and bloomberg_security_type_examples string arrays; hints only, not source mappings';
 COMMENT ON COLUMN ref.instrument_type.is_system IS 'Whether this record is system-provided (shipped with Quadra) or organization-specific';
 COMMENT ON COLUMN ref.instrument_type.is_active IS 'Whether this instrument type is currently active';
 
@@ -231,7 +231,7 @@ CREATE TABLE core.instrument (
   instrument_id bigint NOT NULL PRIMARY KEY, -- Master identity issued by mdm.master_key (MDM-managed).
   name text NOT NULL, -- Official instrument name
   short_name text NULL, -- Short/display name for UI
-  instrument_type_code text NOT NULL, -- Type of instrument (COMMON_STOCK, CORP_BOND, CALL_OPTION, etc.)
+  instrument_type_code text NOT NULL, -- Canonical held security or contract type (COMMON_STOCK, CORP_BOND, OPTION, etc.)
   issuer_id bigint NULL, -- Reference to issuer (FIBO: is issued by)
   cusip character varying(12) NULL, -- Committee on Uniform Securities Identification Procedures identifier (9-12 characters)
   isin character varying(12) NULL, -- International Securities Identification Number (12 characters)
@@ -263,6 +263,13 @@ CREATE TABLE core.instrument (
   contract_size numeric(25,2) NULL, -- Contract size for derivatives (number of underlying units per contract)
   trade_date date NULL, -- Trade execution date (for OTC instruments, may differ from issue_date for bilateral trades)
   settlement_date date NULL, -- Settlement date (for FX forwards, futures, different from expiry_date/maturity_date)
+  pay_receive text NULL CHECK (pay_receive IS NULL OR pay_receive IN ('PAY','RECEIVE')),
+  rate_type text NULL CHECK (rate_type IS NULL OR rate_type IN ('FIXED','FLOATING','HYBRID')),
+  payment_calendar_code text NULL, -- For swap legs: business-day calendar used to adjust payment dates
+  fixing_calendar_code text NULL, -- For swap legs: business-day calendar used to set rate fixing dates
+  business_day_convention text NULL CHECK (business_day_convention IS NULL OR business_day_convention IN ('FOLLOWING','MODIFIED_FOLLOWING','PRECEDING','MODIFIED_PRECEDING','UNADJUSTED')),
+  fixing_lag_days integer NULL CHECK (fixing_lag_days IS NULL OR fixing_lag_days >= 0), -- For swap legs: business days before the reset that the rate is fixed, on fixing_calendar_code
+  payment_lag_days integer NULL CHECK (payment_lag_days IS NULL OR payment_lag_days >= 0), -- For swap legs: business days after the accrual period ends that payment is made, on payment_calendar_code
   day_count_convention text NULL, -- Day count convention: 30/360, ACT/360, ACT/ACT, ACT/365, 30E/360, 30E/360_ISDA
   payment_frequency integer NULL CHECK ((payment_frequency IS NULL OR (payment_frequency = ANY (ARRAY[1, 2, 4, 12])))), -- Payment frequency per year for swaps (may differ from coupon_frequency)
   floating_rate_index text NULL, -- Floating rate index: LIBOR_3M, SOFR, EURIBOR_6M, SONIA, ESTR, etc.
@@ -289,7 +296,7 @@ COMMENT ON TABLE core.instrument IS 'Current state securities master with all id
 COMMENT ON COLUMN core.instrument.instrument_id IS 'Master identity issued by mdm.master_key (MDM-managed).';
 COMMENT ON COLUMN core.instrument.name IS 'Official instrument name';
 COMMENT ON COLUMN core.instrument.short_name IS 'Short/display name for UI';
-COMMENT ON COLUMN core.instrument.instrument_type_code IS 'Type of instrument (COMMON_STOCK, CORP_BOND, CALL_OPTION, etc.)';
+COMMENT ON COLUMN core.instrument.instrument_type_code IS 'Canonical held security or contract type (COMMON_STOCK, CORP_BOND, OPTION, etc.)';
 COMMENT ON COLUMN core.instrument.issuer_id IS 'Reference to issuer (FIBO: is issued by)';
 COMMENT ON COLUMN core.instrument.cusip IS 'Committee on Uniform Securities Identification Procedures identifier (9-12 characters)';
 COMMENT ON COLUMN core.instrument.isin IS 'International Securities Identification Number (12 characters)';
@@ -318,6 +325,10 @@ COMMENT ON COLUMN core.instrument.expiry_date IS 'Expiration date for derivative
 COMMENT ON COLUMN core.instrument.contract_size IS 'Contract size for derivatives (number of underlying units per contract)';
 COMMENT ON COLUMN core.instrument.trade_date IS 'Trade execution date (for OTC instruments, may differ from issue_date for bilateral trades)';
 COMMENT ON COLUMN core.instrument.settlement_date IS 'Settlement date (for FX forwards, futures, different from expiry_date/maturity_date)';
+COMMENT ON COLUMN core.instrument.payment_calendar_code IS 'For swap legs: business-day calendar used to adjust payment dates';
+COMMENT ON COLUMN core.instrument.fixing_calendar_code IS 'For swap legs: business-day calendar used to set rate fixing dates';
+COMMENT ON COLUMN core.instrument.fixing_lag_days IS 'For swap legs: business days before the reset that the rate is fixed, on fixing_calendar_code';
+COMMENT ON COLUMN core.instrument.payment_lag_days IS 'For swap legs: business days after the accrual period ends that payment is made, on payment_calendar_code';
 COMMENT ON COLUMN core.instrument.day_count_convention IS 'Day count convention: 30/360, ACT/360, ACT/ACT, ACT/365, 30E/360, 30E/360_ISDA';
 COMMENT ON COLUMN core.instrument.payment_frequency IS 'Payment frequency per year for swaps (may differ from coupon_frequency)';
 COMMENT ON COLUMN core.instrument.floating_rate_index IS 'Floating rate index: LIBOR_3M, SOFR, EURIBOR_6M, SONIA, ESTR, etc.';
@@ -447,6 +458,7 @@ CREATE TABLE core.transaction (
   settlement_date date NULL, -- Date when trade settles (cash and securities exchanged)
   record_date date NOT NULL, -- Date when transaction was recorded/booked/posted in the system
   transaction_type_code text NOT NULL, -- Transaction classification
+  book_type_code text NOT NULL DEFAULT 'DEFAULT', -- Book of record this row belongs to (DEFAULT, IBOR, ABOR, PBOR, CBOR, EBOR, TBOR); an independent view, not an alias of another book. The same trade can be held once per book
   transaction_status text NOT NULL DEFAULT 'PENDING', -- Transaction lifecycle status: PENDING, CONFIRMED, SETTLED, CANCELLED, FAILED
   quantity numeric(25,6) NOT NULL, -- Number of units traded (positive for buys/receipts, negative for sells/deliveries)
   price_local numeric(25,6) NULL, -- Execution price per unit in local currency (null for transfers, corporate actions)
@@ -484,6 +496,8 @@ CREATE TABLE core.transaction (
   is_cancelled boolean NOT NULL DEFAULT FALSE, -- Flag indicating if transaction was cancelled or voided
   cancelled_transaction_id bigint NULL, -- Reference to the original transaction if this is a cancellation transaction
   cancellation_reason text NULL, -- Reason for transaction cancellation (trade break, settlement fail, correction)
+  replaces_transaction_id bigint NULL CHECK (replaces_transaction_id IS NULL OR replaces_transaction_id <> transaction_id), -- On a rebooked trade: the cancelled trade this one supersedes. The cancelled trade stays as a cancelled record. Not the same as cancelled_transaction_id, which marks a row that reverses another
+  terms_version integer NOT NULL DEFAULT 1, -- Version of the trade's economic terms, starting at 1 and maintained only by a database trigger. It goes up by one when an update changes transaction_type_code, quantity, price_local, price_base, local_currency_code, base_currency_code, instrument_id, portfolio_code, account_code or trade_date. Any other change, such as fees, settlement date or comments, keeps it
   status text NULL, -- Transaction status (e.g., CANCELLED, PENDING) - optional by default
   created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -498,6 +512,7 @@ COMMENT ON COLUMN core.transaction.trade_date IS 'Date when trade was executed i
 COMMENT ON COLUMN core.transaction.settlement_date IS 'Date when trade settles (cash and securities exchanged)';
 COMMENT ON COLUMN core.transaction.record_date IS 'Date when transaction was recorded/booked/posted in the system';
 COMMENT ON COLUMN core.transaction.transaction_type_code IS 'Transaction classification';
+COMMENT ON COLUMN core.transaction.book_type_code IS 'Book of record this row belongs to (DEFAULT, IBOR, ABOR, PBOR, CBOR, EBOR, TBOR); an independent view, not an alias of another book. The same trade can be held once per book';
 COMMENT ON COLUMN core.transaction.transaction_status IS 'Transaction lifecycle status: PENDING, CONFIRMED, SETTLED, CANCELLED, FAILED';
 COMMENT ON COLUMN core.transaction.quantity IS 'Number of units traded (positive for buys/receipts, negative for sells/deliveries)';
 COMMENT ON COLUMN core.transaction.price_local IS 'Execution price per unit in local currency (null for transfers, corporate actions)';
@@ -535,6 +550,8 @@ COMMENT ON COLUMN core.transaction.source_code IS 'Source system providing trans
 COMMENT ON COLUMN core.transaction.is_cancelled IS 'Flag indicating if transaction was cancelled or voided';
 COMMENT ON COLUMN core.transaction.cancelled_transaction_id IS 'Reference to the original transaction if this is a cancellation transaction';
 COMMENT ON COLUMN core.transaction.cancellation_reason IS 'Reason for transaction cancellation (trade break, settlement fail, correction)';
+COMMENT ON COLUMN core.transaction.replaces_transaction_id IS 'On a rebooked trade: the cancelled trade this one supersedes. The cancelled trade stays as a cancelled record. Not the same as cancelled_transaction_id, which marks a row that reverses another';
+COMMENT ON COLUMN core.transaction.terms_version IS 'Version of the trade''s economic terms, starting at 1 and maintained only by a database trigger. It goes up by one when an update changes transaction_type_code, quantity, price_local, price_base, local_currency_code, base_currency_code, instrument_id, portfolio_code, account_code or trade_date. Any other change, such as fees, settlement date or comments, keeps it';
 COMMENT ON COLUMN core.transaction.status IS 'Transaction status (e.g., CANCELLED, PENDING) - optional by default';
 
 -- Portfolio position holdings with dual-currency support (base and local)
@@ -542,7 +559,9 @@ CREATE TABLE core.position (
   position_id bigint GENERATED BY DEFAULT AS IDENTITY NOT NULL PRIMARY KEY, -- Auto-generated surrogate primary key for position records
   portfolio_code text NOT NULL, -- Reference to portfolio holding this position
   instrument_id bigint NOT NULL, -- Reference to the financial instrument held
+  backing_source_position_id bigint NULL CHECK (backing_source_position_id IS NULL OR backing_source_position_id <> position_id), -- For a derived cash backing position: the derivative position it backs
   position_type_code text NOT NULL DEFAULT 'DEFAULT', -- Type of position valuation (EOD, INTRADAY, PRELIM, FINAL, NAV_CALC)
+  book_type_code text NOT NULL DEFAULT 'DEFAULT', -- Book of record this row belongs to (DEFAULT, IBOR, ABOR, PBOR, CBOR, EBOR, TBOR); an independent view, not an alias of another book
   base_currency_code character varying(3) NOT NULL, -- Portfolio's base currency for reporting (e.g., USD for US portfolios, EUR for European portfolios)
   position_date date NOT NULL, -- Date of position observation (valuation date)
   quantity numeric(25,6) NOT NULL, -- Number of units held (can be fractional for funds, negative for short positions)
@@ -581,7 +600,9 @@ COMMENT ON TABLE core.position IS 'Portfolio position holdings with dual-currenc
 COMMENT ON COLUMN core.position.position_id IS 'Auto-generated surrogate primary key for position records';
 COMMENT ON COLUMN core.position.portfolio_code IS 'Reference to portfolio holding this position';
 COMMENT ON COLUMN core.position.instrument_id IS 'Reference to the financial instrument held';
+COMMENT ON COLUMN core.position.backing_source_position_id IS 'For a derived cash backing position: the derivative position it backs';
 COMMENT ON COLUMN core.position.position_type_code IS 'Type of position valuation (EOD, INTRADAY, PRELIM, FINAL, NAV_CALC)';
+COMMENT ON COLUMN core.position.book_type_code IS 'Book of record this row belongs to (DEFAULT, IBOR, ABOR, PBOR, CBOR, EBOR, TBOR); an independent view, not an alias of another book';
 COMMENT ON COLUMN core.position.base_currency_code IS 'Portfolio''s base currency for reporting (e.g., USD for US portfolios, EUR for European portfolios)';
 COMMENT ON COLUMN core.position.position_date IS 'Date of position observation (valuation date)';
 COMMENT ON COLUMN core.position.quantity IS 'Number of units held (can be fractional for funds, negative for short positions)';
@@ -646,6 +667,7 @@ CREATE TABLE fund.fund (
   fund_id bigint GENERATED BY DEFAULT AS IDENTITY NOT NULL PRIMARY KEY, -- Auto-generated surrogate key for fund records
   fund_code text NOT NULL UNIQUE, -- Unique business code for the fund (e.g., GROWTH_FUND_IV, CREDIT_OPP_2024)
   fund_name text NOT NULL, -- Full legal name of the fund
+  party_id bigint NOT NULL UNIQUE, -- Mastered party for this fund vehicle's own legal entity; each feeder, parallel or co-invest vehicle has its own
   short_name text NULL, -- Short display name for UI
   fund_type_code text NOT NULL, -- Type of fund vehicle: CLOSED_END, OPEN_END, EVERGREEN, CO_INVESTMENT, FUND_OF_FUNDS, FEEDER, MASTER, SECONDARY
   portfolio_code text NOT NULL UNIQUE, -- Link to core portfolio (the fund IS a portfolio for position/valuation tracking)
@@ -683,6 +705,7 @@ COMMENT ON TABLE fund.fund IS 'Master table for fund vehicles - private equity, 
 COMMENT ON COLUMN fund.fund.fund_id IS 'Auto-generated surrogate key for fund records';
 COMMENT ON COLUMN fund.fund.fund_code IS 'Unique business code for the fund (e.g., GROWTH_FUND_IV, CREDIT_OPP_2024)';
 COMMENT ON COLUMN fund.fund.fund_name IS 'Full legal name of the fund';
+COMMENT ON COLUMN fund.fund.party_id IS 'Mastered party for this fund vehicle''s own legal entity; each feeder, parallel or co-invest vehicle has its own';
 COMMENT ON COLUMN fund.fund.short_name IS 'Short display name for UI';
 COMMENT ON COLUMN fund.fund.fund_type_code IS 'Type of fund vehicle: CLOSED_END, OPEN_END, EVERGREEN, CO_INVESTMENT, FUND_OF_FUNDS, FEEDER, MASTER, SECONDARY';
 COMMENT ON COLUMN fund.fund.portfolio_code IS 'Link to core portfolio (the fund IS a portfolio for position/valuation tracking)';
@@ -864,8 +887,10 @@ ALTER TABLE core.transaction ADD FOREIGN KEY (base_currency_code) REFERENCES ref
 ALTER TABLE core.transaction ADD FOREIGN KEY (local_currency_code) REFERENCES ref.currency(currency_code);
 ALTER TABLE core.transaction ADD FOREIGN KEY (source_code) REFERENCES ref.source(source_code);
 ALTER TABLE core.transaction ADD FOREIGN KEY (cancelled_transaction_id) REFERENCES core.transaction(transaction_id);
+ALTER TABLE core.transaction ADD FOREIGN KEY (replaces_transaction_id) REFERENCES core.transaction(transaction_id);
 ALTER TABLE core.position ADD FOREIGN KEY (portfolio_code) REFERENCES core.portfolio(portfolio_code);
 ALTER TABLE core.position ADD FOREIGN KEY (instrument_id) REFERENCES core.instrument(instrument_id);
+ALTER TABLE core.position ADD FOREIGN KEY (backing_source_position_id) REFERENCES core.position(position_id);
 ALTER TABLE core.position ADD FOREIGN KEY (position_type_code) REFERENCES ref.position_type(position_type_code);
 ALTER TABLE core.position ADD FOREIGN KEY (base_currency_code) REFERENCES ref.currency(currency_code);
 ALTER TABLE core.position ADD FOREIGN KEY (local_currency_code) REFERENCES ref.currency(currency_code);
@@ -881,3 +906,15 @@ ALTER TABLE pm.deal ADD FOREIGN KEY (deal_type_code) REFERENCES pm.deal_type(dea
 ALTER TABLE pm.deal ADD FOREIGN KEY (deal_stage_code) REFERENCES pm.deal_stage(deal_stage_code);
 ALTER TABLE pm.deal ADD FOREIGN KEY (instrument_id) REFERENCES core.instrument(instrument_id);
 ALTER TABLE pm.deal ADD FOREIGN KEY (currency_code) REFERENCES ref.currency(currency_code);
+
+-- ============================================================================
+-- MANAGED INDEXES
+-- Unique business keys and PostgreSQL access-path indexes declared in AML
+-- ============================================================================
+CREATE INDEX idx_instrument_issuer_id ON core.instrument(issuer_id);
+CREATE INDEX idx_transaction_source_code ON core.transaction(source_code);
+CREATE INDEX idx_transaction_replaces_transaction_id ON core.transaction(replaces_transaction_id);
+CREATE INDEX idx_position_explorer_portfolio_date ON core.position(portfolio_code, position_date, position_id);
+CREATE INDEX idx_position_explorer_instrument_date ON core.position(instrument_id, position_date, position_id);
+CREATE INDEX idx_position_source_code ON core.position(source_code);
+CREATE INDEX idx_position_backing_source_position_id ON core.position(backing_source_position_id);
